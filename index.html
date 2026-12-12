@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Star Drift</title>
-<meta name="claude:search" content="Star Drift is a free HTML5 canvas space shooter. Steer a small ship, auto-fire at falling rocks and darts, survive waves that speed up, and beat your high score. Plays with keyboard or touch. Similar to classic arcade shoot-em-ups like Galaga.">
+<meta name="claude:search" content="Star Drift is a free HTML5 canvas space shooter. Steer a small ship, auto-fire at falling rocks and darts, survive waves that speed up, fight bosses, grab power-ups, and climb a local top-five leaderboard. Plays with keyboard or touch. Similar to classic arcade shoot-em-ups like Galaga.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
 :root{--bg:#0b1020;--panel:#141b34;--ink:#e8ecff;--mute:#8d97c4;--hot:#ff5d7a;--gold:#ffc857;--cyan:#4de2d0;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
@@ -19,17 +19,20 @@ canvas{width:100%;height:100%;display:block;background:#070b18;border-radius:12p
 #overlay .score{color:var(--ink);font-size:clamp(20px,5vw,26px);margin:10px 0}
 button{margin-top:18px;background:var(--hot);color:#fff;border:0;border-radius:999px;padding:12px 30px;font:inherit;font-size:18px;font-weight:700;cursor:pointer}
 button:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
+.hud{position:absolute;top:8px;left:50%;transform:translateX(-50%);display:flex;gap:8px}.hud button{margin:0;padding:6px 12px;font-size:13px;background:#232c52;border-radius:8px}#board{margin:10px 0 0;padding:0;list-style:none;color:var(--mute);font-size:15px;line-height:1.5}#board b{color:var(--gold)}
 .hidden{display:none!important}
 </style>
 </head>
 <body>
 <div id="wrap">
 <canvas id="c" width="480" height="720"></canvas>
+<div class="hud"><button id="pz">Pause</button><button id="mt">Sound on</button></div>
 <div id="overlay">
 <h1 id="title">Star Drift</h1>
-<p id="msg">Slide your finger or use the arrow keys or WASD to steer. Your ship fires on its own.</p>
+<p id="msg">Slide your finger or use the arrow keys or WASD to steer. Your ship fires on its own. Press P to pause and M to mute.</p>
 <p class="score hidden" id="final"></p>
 <p id="best"></p>
+<ol id="board"></ol>
 <button id="go">Start</button>
 </div>
 </div>
@@ -39,12 +42,46 @@ const W=480,H=720;
 const ov=document.getElementById('overlay'),go=document.getElementById('go'),titleEl=document.getElementById('title'),msgEl=document.getElementById('msg'),finalEl=document.getElementById('final'),bestEl=document.getElementById('best');
 let best=0;
 try{best=parseInt(localStorage.getItem('stardrift-best')||'0',10)||0}catch(e){}
-let state='ready',ship,bullets,foes,parts,stars,score,lives,level,time,spawnT,fireT,shake,hurtT,target;
+let state='ready',ship,bullets,foes,parts,stars,score,lives,level,time,spawnT,fireT,shake,hurtT,target,ebullets,pups,boss,bossLv,rapidT,shieldT,muted=false,ac=null;
 const keys={};
+let board=[];
+try{board=JSON.parse(localStorage.getItem('stardrift-board')||'[]')}catch(e){}
+if(!Array.isArray(board))board=[];
+function renderBoard(){
+const el=document.getElementById('board');
+el.innerHTML=board.length?'<li><b>Top scores</b></li>'+board.map((r,i)=>'<li>'+(i+1)+'. '+(Number(r.s)||0)+' (wave '+(Number(r.w)||1)+')</li>').join(''):'';
+}
+function tone(f,d,type,v,slide){
+if(muted||!ac)return;
+const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+o.type=type;o.frequency.setValueAtTime(f,t);
+if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(30,f*slide),t+d);
+g.gain.setValueAtTime(v,t);g.gain.exponentialRampToValueAtTime(.001,t+d);
+o.connect(g);g.connect(ac.destination);o.start(t);o.stop(t+d);
+}
+function initAudio(){
+if(!ac){try{ac=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}}
+if(ac&&ac.state==='suspended')ac.resume();
+}
+function toggleMute(){muted=!muted;document.getElementById('mt').textContent=muted?'Sound off':'Sound on'}
+function damage(){
+if(shieldT>0){shieldT=0;hurtT=.6;shake=6;burst(ship.x,ship.y,'#ffc857',14);tone(400,.2,'triangle',.08,.5);return}
+lives--;hurtT=1.4;shake=10;burst(ship.x,ship.y,'#4de2d0',26);tone(120,.4,'sawtooth',.1,.4);
+if(lives<=0)end();
+}
+function collect(k){
+tone(520,.15,'triangle',.08,2);
+if(k==='rapid')rapidT=8;else if(k==='shield')shieldT=10;else lives=Math.min(5,lives+1);
+}
+function pause(){
+if(state!=='play')return;
+state='paused';titleEl.textContent='Paused';msgEl.textContent='Your run is safe. Resume when you are ready.';finalEl.classList.add('hidden');go.textContent='Resume';ov.classList.remove('hidden');go.focus();
+}
+function resume(){state='play';ov.classList.add('hidden')}
 stars=Array.from({length:70},()=>({x:Math.random()*W,y:Math.random()*H,s:Math.random()*2+.4}));
 function reset(){
 ship={x:W/2,y:H-90,r:16};
-bullets=[];foes=[];parts=[];
+bullets=[];foes=[];parts=[];ebullets=[];pups=[];boss=null;bossLv=0;rapidT=0;shieldT=0;
 score=0;lives=3;level=1;time=0;spawnT=.6;fireT=0;shake=0;hurtT=0;target=null;
 }
 function burst(x,y,col,n){
@@ -70,14 +107,34 @@ ship.x=Math.max(ship.r,Math.min(W-ship.r,ship.x));
 ship.y=Math.max(ship.r+40,Math.min(H-ship.r,ship.y));
 fireT-=dt;
 if(fireT<=0){
-fireT=.2;
+fireT=rapidT>0?.1:.2;tone(880,.05,'square',.02,.5);
 if(level>=3){bullets.push({x:ship.x-9,y:ship.y-10,r:3},{x:ship.x+9,y:ship.y-10,r:3})}
 else bullets.push({x:ship.x,y:ship.y-14,r:3});
 }
 spawnT-=dt;
-if(spawnT<=0){spawn();spawnT=Math.max(.28,1.05-level*.09)*(.7+Math.random()*.6)}
+if(level%3===0&&bossLv!==level&&!boss){bossLv=level;boss={x:W/2,y:-70,r:44,hp:30+level*5,max:30+level*5,dir:1,fireT:1.5,flash:0};tone(90,.7,'square',.08,1.6)}
+if(spawnT<=0){spawn();spawnT=Math.max(.28,1.05-level*.09)*(.7+Math.random()*.6)*(boss?2.6:1)}
 for(const b of bullets)b.y-=620*dt;
 bullets=bullets.filter(b=>b.y>-10);
+rapidT-=dt;shieldT-=dt;
+if(boss){
+if(boss.y<90)boss.y+=60*dt;
+else{boss.x+=boss.dir*(70+level*6)*dt;if(boss.x>W-boss.r-10)boss.dir=-1;if(boss.x<boss.r+10)boss.dir=1}
+boss.fireT-=dt;
+if(boss.fireT<=0&&boss.y>=90){
+boss.fireT=Math.max(.7,1.6-level*.08);
+for(let i=-1;i<=1;i++){const a=Math.PI/2+i*.35;ebullets.push({x:boss.x,y:boss.y+30,vx:Math.cos(a)*170,vy:Math.sin(a)*170,r:5})}
+tone(300,.15,'square',.04,.5);
+}
+for(const b of bullets){if(!b.dead&&hit(boss,b)){b.dead=true;boss.hp--;boss.flash=.06;burst(b.x,b.y,'#ffc857',2)}}
+if(boss.flash>0)boss.flash-=dt;
+if(boss.hp<=0){score+=200+level*20;burst(boss.x,boss.y,'#ff5d7a',60);burst(boss.x,boss.y,'#ffc857',40);shake=14;tone(80,.8,'sawtooth',.12,.3);pups.push({x:boss.x,y:boss.y,r:12,k:'life'});boss=null}
+else if(hurtT<=0&&hit(boss,{x:ship.x,y:ship.y,r:ship.r-4})){damage();if(state!=='play')return}
+}
+for(const e of ebullets){e.x+=e.vx*dt;e.y+=e.vy*dt;if(hurtT<=0&&hit(e,{x:ship.x,y:ship.y,r:ship.r-4})){e.dead=true;damage();if(state!=='play')return}}
+ebullets=ebullets.filter(e=>!e.dead&&e.y<H+20&&e.x>-20&&e.x<W+20);
+for(const p of pups){p.y+=90*dt;if(hit(p,ship)){p.dead=true;collect(p.k)}}
+pups=pups.filter(p=>!p.dead&&p.y<H+20);
 for(const f of foes){
 f.y+=f.vy*dt;
 if(f.t==='dart'){f.ph+=dt*3;f.x+=Math.sin(f.ph)*90*dt}else f.rot+=f.rs*dt;
@@ -87,11 +144,10 @@ for(const b of bullets){
 if(b.dead||f.hp<=0)continue;
 if(hit(f,b)){b.dead=true;f.hp--;f.flash=.08;burst(b.x,b.y,'#ffc857',3)}
 }
-if(f.hp<=0&&f.v){f.v=0;score+=f.t==='dart'?15:10+Math.round(f.r);burst(f.x,f.y,f.t==='dart'?'#ff5d7a':'#9aa6d8',16);shake=Math.max(shake,3)}
+if(f.hp<=0&&f.v){f.v=0;score+=f.t==='dart'?15:10+Math.round(f.r);burst(f.x,f.y,f.t==='dart'?'#ff5d7a':'#9aa6d8',16);shake=Math.max(shake,3);tone(160,.2,'sawtooth',.05,.3);if(Math.random()<.1)pups.push({x:f.x,y:f.y,r:12,k:['rapid','shield','life'][Math.floor(Math.random()*3)]})}
 if(f.flash)f.flash-=dt;
 if(f.v&&hurtT<=0&&hit(f,{x:ship.x,y:ship.y,r:ship.r-4})){
-f.v=0;f.hp=0;lives--;hurtT=1.4;shake=10;burst(ship.x,ship.y,'#4de2d0',26);
-if(lives<=0){end();return}
+f.v=0;f.hp=0;damage();if(state!=='play')return;
 }
 }
 bullets=bullets.filter(b=>!b.dead);
@@ -104,6 +160,7 @@ shake*=.88;
 function drawShip(){
 if(hurtT>0&&Math.floor(hurtT*14)%2===0)return;
 ctx.save();ctx.translate(ship.x,ship.y);
+if(shieldT>0){ctx.strokeStyle='rgba(255,200,87,'+(shieldT<2?.4:.9)+')';ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,0,26,0,6.283);ctx.stroke()}
 ctx.fillStyle='#ff9a3c';
 ctx.beginPath();ctx.moveTo(-6,14);ctx.lineTo(0,24+Math.random()*8);ctx.lineTo(6,14);ctx.fill();
 ctx.fillStyle='#4de2d0';
@@ -129,6 +186,23 @@ ctx.beginPath();ctx.arc(-f.r*.25,-f.r*.2,f.r*.22,0,6.283);ctx.fill();
 }
 ctx.restore();
 }
+function drawBoss(){
+ctx.save();ctx.translate(boss.x,boss.y);
+const c=boss.flash>0?'#ffffff':null;
+ctx.fillStyle=c||'#ff5d7a';
+ctx.beginPath();ctx.moveTo(0,40);ctx.lineTo(46,-10);ctx.lineTo(30,-34);ctx.lineTo(-30,-34);ctx.lineTo(-46,-10);ctx.closePath();ctx.fill();
+ctx.fillStyle=c||'#3a2142';ctx.beginPath();ctx.arc(0,-4,14,0,6.283);ctx.fill();
+ctx.fillStyle=c||'#ffc857';ctx.beginPath();ctx.arc(0,-4,6,0,6.283);ctx.fill();
+ctx.restore();
+ctx.fillStyle='#232c52';ctx.fillRect(W/2-100,58,200,8);
+ctx.fillStyle='#ff5d7a';ctx.fillRect(W/2-100,58,200*Math.max(0,boss.hp/boss.max),8);
+}
+const PUP={rapid:['#4de2d0','R'],shield:['#ffc857','S'],life:['#ff5d7a','+']};
+function drawPup(p){
+const d=PUP[p.k];
+ctx.fillStyle=d[0];ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.283);ctx.fill();
+ctx.fillStyle='#0b1020';ctx.font='700 14px "Trebuchet MS",system-ui,sans-serif';ctx.textAlign='center';ctx.fillText(d[1],p.x,p.y+5);
+}
 function draw(){
 ctx.save();
 ctx.clearRect(0,0,W,H);
@@ -144,6 +218,9 @@ if(state!=='ready'){
 ctx.fillStyle='#ffc857';
 for(const b of bullets){ctx.beginPath();ctx.roundRect(b.x-2,b.y-8,4,14,2);ctx.fill()}
 for(const f of foes)drawFoe(f);
+if(boss)drawBoss();
+ctx.fillStyle='#ff9a3c';for(const e of ebullets){ctx.beginPath();ctx.arc(e.x,e.y,e.r,0,6.283);ctx.fill()}
+for(const p of pups)drawPup(p);
 drawShip();
 for(const p of parts){ctx.globalAlpha=Math.max(0,p.l/p.m);ctx.fillStyle=p.c;ctx.fillRect(p.x-2,p.y-2,4,4)}
 ctx.globalAlpha=1;
@@ -152,6 +229,8 @@ ctx.restore();
 if(state==='play'){
 ctx.fillStyle='#e8ecff';ctx.font='700 22px "Trebuchet MS",system-ui,sans-serif';ctx.textAlign='left';
 ctx.fillText(String(score),16,30);
+ctx.font='600 13px "Trebuchet MS",system-ui,sans-serif';ctx.fillStyle='#4de2d0';
+ctx.fillText((rapidT>0?'Rapid '+Math.ceil(rapidT)+'s  ':'')+(shieldT>0?'Shield '+Math.ceil(shieldT)+'s':''),16,50);
 ctx.textAlign='right';ctx.fillStyle='#8d97c4';ctx.font='600 14px "Trebuchet MS",system-ui,sans-serif';
 ctx.fillText('Wave '+level,W-16,26);
 for(let i=0;i<lives;i++){
@@ -169,12 +248,14 @@ draw();
 requestAnimationFrame(loop);
 }
 function start(){
-reset();state='play';ov.classList.add('hidden');
+initAudio();reset();state='play';ov.classList.add('hidden');
 }
 function end(){
 state='over';
 const fresh=score>best;
 if(fresh){best=score;try{localStorage.setItem('stardrift-best',String(best))}catch(e){}}
+if(score>0){board.push({s:score,w:level});board.sort((a,b)=>b.s-a.s);board=board.slice(0,5);try{localStorage.setItem('stardrift-board',JSON.stringify(board))}catch(e){}}
+renderBoard();
 titleEl.textContent='Ship lost';
 msgEl.textContent=fresh?'New high score.':'Reach a higher wave to beat your best.';
 finalEl.textContent='Score '+score+' · Wave '+level;
@@ -189,16 +270,22 @@ target={x:(e.clientX-r.left)/r.width*W,y:(e.clientY-r.top)/r.height*H-(e.pointer
 }
 cv.addEventListener('pointerdown',e=>{if(state==='play')setTarget(e)});
 cv.addEventListener('pointermove',e=>{if(state==='play'&&(e.buttons||e.pointerType==='touch'))setTarget(e)});
-go.addEventListener('click',start);
+go.addEventListener('click',()=>{initAudio();if(state==='paused')resume();else start()});
+document.getElementById('pz').addEventListener('click',e=>{e.currentTarget.blur();if(state==='play')pause();else if(state==='paused')resume()});
+document.getElementById('mt').addEventListener('click',e=>{e.currentTarget.blur();toggleMute()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
 addEventListener('keydown',e=>{
 const k=e.key.length===1?e.key.toLowerCase():e.key;
 keys[k]=true;
 if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' '].includes(e.key))e.preventDefault();
-if(e.key==='Enter'&&state!=='play'&&!ov.classList.contains('hidden'))start();
+if(e.key==='Enter'&&state!=='play'&&!ov.classList.contains('hidden')){e.preventDefault();initAudio();if(state==='paused')resume();else start()}
+if(k==='p'||k==='Escape'){if(state==='play')pause();else if(state==='paused')resume()}
+if(k==='m')toggleMute();
 });
 addEventListener('keyup',e=>{keys[e.key.length===1?e.key.toLowerCase():e.key]=false});
 reset();
 bestEl.textContent=best?'Best '+best:'';
+renderBoard();
 requestAnimationFrame(loop);
 </script>
 </body>
